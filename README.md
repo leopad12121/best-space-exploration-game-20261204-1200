@@ -17,7 +17,7 @@ runs out.
   an ice moon, a volcanic world, an ocean world, a barren rock), a derelict
   ship, a signal anomaly, and the Shatter asteroid belt — all placed by a
   seeded generator, so every seed is a new system.
-- **Decisions:** fuel is finite and every burn costs it. Ice harvests
+- **Decisions:** fuel is finite and every burn costs it. Ice refines
   straight into the tank; the gate refuels for free. Solar flares burn the
   inner system on a schedule. The belt is rich in titanium — and rough on
   hulls.
@@ -25,8 +25,8 @@ runs out.
   gate (extended tanks, long-range scanner, efficient thrusters), and an
   expedition rating on the mission-end screen.
 - **Feel:** inertial drift with visible thrust and braking, a scan that
-  answers with a ring and a discovery banner, synthesised WebAudio sound
-  (mute with M), and a star-chart minimap.
+  answers with a closing ring and a discovery banner, synthesised WebAudio
+  sound (mute with M), and a star-chart minimap.
 
 ## Run it
 
@@ -39,9 +39,9 @@ No build step, no network: plain static files (HTML + canvas + ES modules).
 
 ## Controls
 
-W / S — thrust · A / D — steer · SHIFT — boost · SPACE — brake
+W — thrust · A / D — steer · SHIFT — boost · SPACE — brake
 E — scan (hold) · H — harvest (hold) · 1/2/3 — buy upgrades at the gate
-P / ESC — pause · M — mute · TAB — log
+P / ESC — pause · M — mute · R — fly again after the mission ends
 
 ## Screenshots
 
