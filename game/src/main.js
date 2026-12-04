@@ -1,178 +1,465 @@
-// Boot and the one loop for VEYRA REACH: input is read every frame, the world
-// advances in fixed 1/60 s steps, and the renderer paints what is there. The
-// game moves between title, play, paused and mission-over screens.
-// ?seed=N fixes the star system. ?shot=cover|scan|belt|complete (with &seed=N)
-// stages that scene instead of running the loop, paints it twice and sets
-// window.__shotReady for a screenshot.
-import { BEST_KEY, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, stepWorld } from './world.js';
+// VEYRA REACH — game state, rules and the main loop.
+// The loop: title -> play -> (paused) -> over. The rules live here: the
+// mission clock, scanning, harvesting, docking, upgrades, flares, collisions
+// and the win/lose conditions. Rendering lives in draw.js; the staged
+// screenshot scenes live in shots.js.
 import {
-  EVENT_DISCOVERY, EVENT_DAMAGE, EVENT_WIN, EVENT_LOSE, EVENT_SCAN_DONE,
-  EVENT_HARVEST, EVENT_DOCK, EVENT_FLARE_WARN, EVENT_UPGRADE,
+  BEST_STORAGE_KEY, CARGO_GOAL, FLARE, GATE, HARVEST, MISSION_TIME,
+  RESOURCES, SCAN, SHIP, SURVEY_NOTES, UPGRADES, VIEW_HEIGHT, VIEW_WIDTH,
+} from './data.js';
+import { makeRng } from './rng.js';
+import {
+  allBodies, createWorld, distToStar, flarePhase, rocksNear, stepWorld,
+  surveyedCount, totalBodies,
 } from './world.js';
-import {
-  ACTION_CONFIRM, ACTION_PAUSE, ACTION_MUTE, ACTION_LOG,
-  ACTION_BUY_1, ACTION_BUY_2, ACTION_BUY_3, createInput,
-} from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { createAudio } from './audio.js';
-import { stageShot } from './shots.js';
+import { collideCircle, createShip, distanceTo, shipSpeed, stepShip } from './ship.js';
+import { createInput } from './input.js';
+import { createSound } from './sound.js';
+import { drawGame } from './draw.js';
+import { stageScene } from './shots.js';
 
-const MAX_FRAME = 0.25;
+const STEP = 1 / 60;
 
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+export function createGame(seed) {
+  const world = createWorld(seed);
+  // Start just outside the gate's dock ring, so the expedition begins
+  // flying, not already docked.
+  const ship = createShip(world.gate.x + 230, world.gate.y + 95, -0.6);
+  return {
+    seed,
+    mode: 'title',
+    world,
+    ship,
+    elapsed: 0,
+    cargo: { helium: 0, titanium: 0, xenocrystal: 0, ice: 0 },
+    cargoTotal: 0,
+    docked: false,
+    dockCooldown: 0,
+    scanTarget: null,
+    scanFrac: 0,
+    harvestTarget: null,
+    harvestFrac: 0,
+    harvestTimer: 0,
+    log: [],
+    banner: null,
+    particles: [],
+    floats: [],
+    upgrades: { tanks: false, scanner: false, thrusters: false },
+    outcome: null,
+    camera: { x: ship.x - VIEW_WIDTH / 2, y: ship.y - VIEW_HEIGHT / 2 },
+    prng: makeRng((seed ^ 0x9e3779b9) >>> 0),
+    best: null,
+    flareAlarmed: false,
+    time: 0,
+  };
+}
 
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed)() * 4294967296 | 0);
-// Debug handle for play-testing (read-only state inspection from a console).
-window.__veyra = world;
-const renderer = createRenderer(canvas);
-const audio = createAudio();
+export function addLog(g, text) {
+  g.log.push(text);
+  if (g.log.length > 40) g.log.shift();
+}
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+export function showBanner(g, title, sub, seconds) {
+  g.banner = { title, sub: sub || '', until: g.elapsed + (seconds || 4) };
+}
+
+function spawnSparks(g, x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = g.prng() * Math.PI * 2;
+    const v = (0.4 + g.prng() * 0.6) * speed;
+    g.particles.push({
+      x, y,
+      vx: Math.cos(a) * v, vy: Math.sin(a) * v,
+      life: 0.5 + g.prng() * 0.4, max: 0.9,
+      color, size: 1.5 + g.prng() * 2,
+    });
   }
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best then lasts this visit only.
+function addFloat(g, x, y, text, color) {
+  g.floats.push({ x, y, text, color, life: 1.5, max: 1.5 });
+}
+
+function cargoCount(g) {
+  return g.cargo.helium + g.cargo.titanium + g.cargo.xenocrystal;
+}
+
+function nearestUnsurveyed(g) {
+  const reach = g.upgrades.scanner ? SCAN.reachUpgraded : SCAN.reach;
+  let best = null;
+  let bestD = Infinity;
+  for (const b of allBodies(g.world)) {
+    if (b.surveyed) continue;
+    const d = distanceTo(g.ship, b.x, b.y) - b.radius;
+    if (d < reach && d < bestD) {
+      best = b;
+      bestD = d;
+    }
+  }
+  return best;
+}
+
+function nearestHarvestable(g) {
+  // Surveyed bodies first, then belt rocks with titanium left.
+  let best = null;
+  let bestD = Infinity;
+  for (const b of allBodies(g.world)) {
+    if (!b.surveyed || b.remaining <= 0) continue;
+    const d = distanceTo(g.ship, b.x, b.y) - b.radius;
+    if (d < HARVEST.standoff && d < bestD) {
+      best = b;
+      bestD = d;
+    }
+  }
+  if (best) return { body: best, kind: 'body' };
+  const rocks = rocksNear(g.world, g.ship.x, g.ship.y, 90);
+  for (const { rock } of rocks) {
+    if (rock.titanium > 0) return { body: rock, kind: 'rock' };
+  }
+  return null;
+}
+
+function finishScan(g, body, sound) {
+  body.surveyed = true;
+  const note = SURVEY_NOTES[body.id] || 'Surveyed.';
+  addLog(g, `${body.name} surveyed — ${note}`);
+  showBanner(g, `NEW DISCOVERY — ${body.name} SURVEYED`, note, 4.5);
+  sound.discovery();
+  spawnSparks(g, body.x, body.y, '#7ef0d4', 26, 160);
+  if (body.kind === 'wreck' && body.salvage > 0) {
+    g.cargo.titanium += body.salvage;
+    g.cargoTotal = cargoCount(g);
+    addLog(g, `Salvaged ${body.salvage}u titanium from the wreck's hold.`);
+    addFloat(g, g.ship.x, g.ship.y, `+${body.salvage}u Ti`, RESOURCES.titanium.colour);
   }
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+function collectUnit(g, target, sound) {
+  const res = target.kind === 'rock' ? 'titanium' : target.body.resource;
+  if (target.kind === 'rock') {
+    target.body.titanium -= 1;
+  } else {
+    target.body.remaining -= 1;
   }
-  requestAnimationFrame(paint);
+  if (res === 'ice') {
+    g.ship.fuel = Math.min(g.ship.fuelCap, g.ship.fuel + HARVEST.iceToFuel);
+    addFloat(g, g.ship.x, g.ship.y, `+${HARVEST.iceToFuel} FUEL`, RESOURCES.ice.colour);
+    addLog(g, `Ice refined: +${HARVEST.iceToFuel} fuel.`);
+  } else {
+    g.cargo[res] += 1;
+    g.cargoTotal = cargoCount(g);
+    addFloat(g, g.ship.x, g.ship.y, `+1 ${RESOURCES[res].tag}`, RESOURCES[res].colour);
+  }
+  spawnSparks(g, g.ship.x, g.ship.y, RESOURCES[res].colour, 6, 90);
+  sound.harvestTick();
 }
 
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let logOpen = false;
-  let accumulator = 0;
-  let last = performance.now();
-
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    audio.unlock();
-    audio.confirm();
-    announce('Expedition launched. Survey all 6 planets, collect 30 units of cargo, return to Meridian Gate.');
-  }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    const surveyed = world.state.planets.filter((p) => p.surveyed).length
-      + world.state.sites.filter((s) => s.surveyed).length;
-    if (surveyed > best) {
-      best = surveyed;
-      saveBest(best);
-    }
-    if (world.state.outcome === 'win') audio.win();
-    else audio.alarm();
-    announce(world.state.outcomeReason);
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_MUTE) {
-      const muted = audio.toggleMute();
-      announce(muted ? 'Sound muted.' : 'Sound on.');
-    }
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) {
-      startGame();
-    } else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Expedition resumed.');
-    }
-    if (actions & ACTION_LOG && screen === SCREEN_PLAY) {
-      logOpen = !logOpen;
-      announce(logOpen ? 'Log open.' : 'Log closed.');
-    }
-    if (screen === SCREEN_PLAY && world.state.docked) {
-      if (actions & ACTION_BUY_1) buy('1');
-      else if (actions & ACTION_BUY_2) buy('2');
-      else if (actions & ACTION_BUY_3) buy('3');
-    }
-  }
-
-  function buy(key) {
-    // The purchase itself runs through the world's step input next frame;
-    // stash the key so step() hands it to the world exactly once.
-    pendingBuy = key;
-  }
-  let pendingBuy = null;
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      // The title holds the world still: the mission clock must not run
-      // before the expedition launches.
+function tryBuy(g, up, sound) {
+  if (g.upgrades[up.id]) return;
+  for (const [res, cost] of Object.entries(up.cost)) {
+    if (g.cargo[res] < cost) {
+      addLog(g, `Cannot afford ${up.name}: need ${cost}u ${RESOURCES[res].tag}.`);
       return;
     }
-    const base = input.read();
-    base.buy = pendingBuy;
-    pendingBuy = null;
-    const events = stepWorld(world, base, STEP);
-    if (events & EVENT_SCAN_DONE) audio.discovery();
-    else if (events & EVENT_HARVEST) audio.harvest();
-    else if (events & EVENT_DAMAGE) audio.damage();
-    else if (events & EVENT_DOCK) audio.confirm();
-    else if (events & EVENT_FLARE_WARN) audio.alarm();
-    else if (events & EVENT_UPGRADE) audio.confirm();
-    audio.setThrust(world.state.ship.thrusting ? (world.state.ship.boosting ? 1 : 0.6) : 0);
-    if (events & EVENT_WIN || events & EVENT_LOSE) endGame();
-    else if (events & EVENT_DISCOVERY) announce('New discovery logged.');
   }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
-    }
-    renderer.draw(world.state, screen, best);
+  for (const [res, cost] of Object.entries(up.cost)) g.cargo[res] -= cost;
+  g.cargoTotal = cargoCount(g);
+  g.upgrades[up.id] = true;
+  if (up.id === 'tanks') {
+    g.ship.fuelCap += 60;
+    g.ship.fuel = Math.min(g.ship.fuelCap, g.ship.fuel + 60);
   }
-
-  // Clicking the canvas also launches, so the game is playable by mouse too.
-  canvas.addEventListener('mousedown', () => {
-    audio.unlock();
-    if (screen === SCREEN_TITLE || screen === SCREEN_OVER) startGame();
-  });
-  frame(performance.now());
+  addLog(g, `${up.name} installed.`);
+  showBanner(g, `${up.name} INSTALLED`, up.text, 3);
+  sound.docked();
 }
 
-if (shot) runShot(shot);
-else runGame();
+function rateExpedition(g) {
+  const surveyed = surveyedCount(g.world);
+  const total = totalBodies(g.world);
+  const timeLeft = MISSION_TIME - g.elapsed;
+  if (surveyed === total && timeLeft > 240 && g.ship.hull > 70) return 'S';
+  if (surveyed >= 6 && timeLeft > 120) return 'A';
+  if (surveyed >= 4) return 'B';
+  return 'C';
+}
+
+export function endMission(g, won, reason, sound) {
+  if (g.mode === 'over') return;
+  g.mode = 'over';
+  g.outcome = {
+    won,
+    reason,
+    rating: won ? rateExpedition(g) : null,
+    surveyed: surveyedCount(g.world),
+    total: totalBodies(g.world),
+    cargo: g.cargoTotal,
+    timeUsed: g.elapsed,
+    hull: g.ship.hull,
+    fuel: g.ship.fuel,
+  };
+  if (won) {
+    sound.win();
+    const summary = `${g.outcome.rating} · ${g.outcome.surveyed}/${g.outcome.total} surveyed · ${g.cargoTotal}u delivered`;
+    try {
+      const prev = window.localStorage.getItem(BEST_STORAGE_KEY);
+      if (!prev) window.localStorage.setItem(BEST_STORAGE_KEY, summary);
+    } catch { /* best result is optional */ }
+    g.best = summary;
+  } else {
+    sound.alarm();
+  }
+  addLog(g, won ? 'Expedition complete. Cargo delivered to MERIDIAN GATE.'
+    : `Expedition lost: ${reason}`);
+}
+
+// One fixed step of the live game. Exported so the staged scenes and the
+// headless tests can drive the rules without a browser.
+export function stepGame(g, dt, keys, sound) {
+  if (g.mode !== 'play') return;
+  g.elapsed += dt;
+  g.time += dt;
+  stepWorld(g.world, dt);
+
+  const flare = flarePhase(g.elapsed);
+  const inInner = distToStar(g.world, g.ship.x, g.ship.y) < FLARE.inner;
+  if (flare.phase === 'warn' && !g.flareAlarmed) {
+    g.flareAlarmed = true;
+    addLog(g, 'Solar flare warning — clear the inner system.');
+    sound.alarm();
+  }
+  if (flare.phase === 'calm') g.flareAlarmed = false;
+  if (flare.phase === 'burn' && inInner) {
+    g.ship.hull = Math.max(0, g.ship.hull - FLARE.damage * dt);
+    if (g.prng() < dt * 6) {
+      spawnSparks(g, g.ship.x, g.ship.y, '#ff7a3c', 2, 120);
+    }
+  }
+
+  // Docking: slow and close to the gate, with a cooldown after undocking.
+  g.dockCooldown = Math.max(0, g.dockCooldown - dt);
+  const gateDist = distanceTo(g.ship, g.world.gate.x, g.world.gate.y);
+  if (!g.docked && g.dockCooldown <= 0 && gateDist < g.world.gate.r + GATE.dockReach
+    && shipSpeed(g.ship) < GATE.dockSpeed) {
+    g.docked = true;
+    g.ship.vx = 0;
+    g.ship.vy = 0;
+    addLog(g, 'Docked at MERIDIAN GATE. Refuelling and repairing.');
+    showBanner(g, 'DOCKED — MERIDIAN GATE', 'Refuel · Repair · Upgrades', 3);
+    sound.docked();
+    if (g.cargoTotal >= CARGO_GOAL) {
+      endMission(g, true, 'Cargo delivered. The Reach is charted.', sound);
+      return;
+    }
+  }
+
+  if (g.docked) {
+    g.ship.fuel = Math.min(g.ship.fuelCap, g.ship.fuel + GATE.refuelRate * dt);
+    g.ship.hull = Math.min(SHIP.hullCap, g.ship.hull + GATE.repairRate * dt);
+    // Undock on thrust.
+    if (keys.has('KeyW') || keys.has('ArrowUp')) {
+      g.docked = false;
+      g.dockCooldown = GATE.cooldown;
+      g.ship.angle = Math.atan2(
+        g.ship.y - g.world.gate.y, g.ship.x - g.world.gate.x,
+      );
+      addLog(g, 'Undocked. Expedition resumes.');
+    }
+  } else {
+    stepShip(g.ship, keys, dt, g.upgrades.thrusters);
+    if (g.ship.thrusting && g.prng() < dt * 20) {
+      spawnSparks(g, g.ship.x - Math.cos(g.ship.angle) * 16,
+        g.ship.y - Math.sin(g.ship.angle) * 16, '#ffb347', 1, 40);
+    }
+  }
+
+  // Collisions: the star burns, planets and rocks bruise.
+  const starD = distToStar(g.world, g.ship.x, g.ship.y);
+  if (starD < g.world.star.r + SHIP.size) {
+    const nx = g.ship.x / (starD || 1);
+    const ny = g.ship.y / (starD || 1);
+    g.ship.x = nx * (g.world.star.r + SHIP.size);
+    g.ship.y = ny * (g.world.star.r + SHIP.size);
+    g.ship.hull = Math.max(0, g.ship.hull - 24 * dt);
+    spawnSparks(g, g.ship.x, g.ship.y, '#ff8a30', 3, 140);
+  }
+  for (const body of allBodies(g.world)) {
+    if (collideCircle(g.ship, body.x, body.y, body.radius, 8)) {
+      addLog(g, `Hull scrape on ${body.name} — hull ${Math.round(g.ship.hull)}%.`);
+      spawnSparks(g, g.ship.x, g.ship.y, '#c9d4e3', 8, 130);
+      sound.thud();
+    }
+  }
+  for (const { rock } of rocksNear(g.world, g.ship.x, g.ship.y, 4)) {
+    if (collideCircle(g.ship, rock.x, rock.y, rock.r, 6)) {
+      addLog(g, 'Rock strike in the Shatter belt — hull down.');
+      spawnSparks(g, g.ship.x, g.ship.y, '#ffb347', 10, 150);
+      sound.thud();
+    }
+  }
+
+  // World edge: turn the ship back with a nudge.
+  if (Math.hypot(g.ship.x, g.ship.y) > 3800) {
+    const d = Math.hypot(g.ship.x, g.ship.y);
+    g.ship.x = (g.ship.x / d) * 3800;
+    g.ship.y = (g.ship.y / d) * 3800;
+    g.ship.vx *= -0.4;
+    g.ship.vy *= -0.4;
+    addLog(g, 'Chart edge reached — turning back.');
+  }
+
+  // Scanning: hold E near an unsurveyed body.
+  if (!g.docked && keys.has('KeyE')) {
+    const target = nearestUnsurveyed(g);
+    if (target) {
+      if (g.scanTarget !== target) {
+        g.scanTarget = target;
+        g.scanFrac = 0;
+      }
+      const scanTime = g.upgrades.scanner ? SCAN.timeUpgraded : SCAN.time;
+      g.scanFrac += dt / scanTime;
+      if (g.prng() < dt * 8) {
+        spawnSparks(g, target.x, target.y, '#7ef0d4', 1, 60);
+      }
+      if (g.scanFrac >= 1) {
+        finishScan(g, target, sound);
+        g.scanTarget = null;
+        g.scanFrac = 0;
+      }
+    } else {
+      g.scanTarget = null;
+      g.scanFrac = 0;
+    }
+  } else {
+    g.scanTarget = null;
+    g.scanFrac = 0;
+  }
+
+  // Harvesting: hold H near a surveyed body with stock, or a live rock.
+  if (!g.docked && keys.has('KeyH')) {
+    const target = nearestHarvestable(g);
+    if (target) {
+      g.harvestTarget = target;
+      g.harvestTimer += dt;
+      g.harvestFrac = (g.harvestTimer % HARVEST.perUnit) / HARVEST.perUnit;
+      if (g.harvestTimer >= HARVEST.perUnit) {
+        g.harvestTimer -= HARVEST.perUnit;
+        collectUnit(g, target, sound);
+      }
+    } else {
+      g.harvestTarget = null;
+      g.harvestFrac = 0;
+      g.harvestTimer = 0;
+    }
+  } else {
+    g.harvestTarget = null;
+    g.harvestFrac = 0;
+    g.harvestTimer = 0;
+  }
+
+  // Particles and floating texts age out.
+  for (const p of g.particles) {
+    p.life -= dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+  }
+  g.particles = g.particles.filter((p) => p.life > 0);
+  for (const f of g.floats) f.life -= dt;
+  g.floats = g.floats.filter((f) => f.life > 0);
+
+  // Camera follows the ship, clamped to the chart.
+  const tx = g.ship.x - VIEW_WIDTH / 2;
+  const ty = g.ship.y - VIEW_HEIGHT / 2;
+  g.camera.x += (tx - g.camera.x) * Math.min(1, dt * 4);
+  g.camera.y += (ty - g.camera.y) * Math.min(1, dt * 4);
+
+  // Lose conditions.
+  if (g.ship.hull <= 0) {
+    endMission(g, false, 'KESTREL broke apart. Hull at zero.', sound);
+  } else if (g.elapsed >= MISSION_TIME) {
+    endMission(g, false, 'The mission clock ran out before the cargo came home.', sound);
+  }
+}
+
+// ---- boot -----------------------------------------------------------------
+
+function boot() {
+  const params = new URLSearchParams(window.location.search);
+  const seed = Number(params.get('seed') || '1') || 1;
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const input = createInput();
+  const sound = createSound();
+  input.attach();
+
+  const g = createGame(seed);
+  try {
+    g.best = window.localStorage.getItem(BEST_STORAGE_KEY);
+  } catch { /* no best result stored */ }
+  addLog(g, 'Expedition brief: scan 6 planets, harvest 30u, return to the gate.');
+  addLog(g, 'MERIDIAN GATE is home. Solar flares burn the inner system.');
+
+  const shot = params.get('shot');
+  if (shot) {
+    // Staged scene for screenshots: fixed steps, then one still frame.
+    g.mode = 'play';
+    stageScene(g, shot, sound);
+    if (!g.cameraLocked) {
+      g.camera.x = g.ship.x - VIEW_WIDTH / 2;
+      g.camera.y = g.ship.y - VIEW_HEIGHT / 2;
+    }
+    drawGame(ctx, g, 12.5);
+    window.__veyra = { game: g, staged: shot };
+    document.title = `VEYRA REACH — ${shot}`;
+    return;
+  }
+
+  let last = performance.now();
+  let acc = 0;
+  function frame(now) {
+    const dt = Math.min(0.1, (now - last) / 1000);
+    last = now;
+    const tapped = input.takePressed();
+    for (const code of tapped) {
+      sound.unlock();
+      if (code === 'Enter' && g.mode === 'title') {
+        g.mode = 'play';
+        addLog(g, 'Expedition launched.');
+        sound.docked();
+      } else if (code === 'KeyR' && g.mode === 'over') {
+        const fresh = createGame(g.seed);
+        Object.assign(g, fresh);
+        g.mode = 'play';
+        addLog(g, 'Expedition launched.');
+      } else if ((code === 'KeyP' || code === 'Escape') && g.mode === 'play') {
+        g.mode = 'paused';
+      } else if ((code === 'KeyP' || code === 'Escape') && g.mode === 'paused') {
+        g.mode = 'play';
+      } else if (code === 'KeyM') {
+        const muted = sound.toggleMute();
+        addLog(g, muted ? 'Sound muted.' : 'Sound on.');
+      } else if (g.docked && g.mode === 'play') {
+        const up = UPGRADES.find((u) => u.key === code.replace('Digit', ''));
+        if (up) tryBuy(g, up, sound);
+      }
+    }
+
+    if (g.mode === 'play') {
+      acc += dt;
+      let guard = 0;
+      while (acc >= STEP && guard < 5) {
+        stepGame(g, STEP, input.keys, sound);
+        acc -= STEP;
+        guard++;
+      }
+    }
+    drawGame(ctx, g, now / 1000);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  // Test hook: lets the headless checks drive the real game.
+  window.__veyra = { game: g, stepGame, createGame };
+}
+
+boot();
